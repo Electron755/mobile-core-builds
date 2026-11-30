@@ -17,8 +17,12 @@ on:
         description: Commit the tag must point to (checked against the upstream repository)
         type: string
         default: d334409de59d1f84e0a28254b1d269fea376bd58
+      device:
+        description: Build the device core (Nix, about 30 min)
+        type: boolean
+        default: true
       simulator:
-        description: Also build the simulator core (cabal, about 1 h without cache)
+        description: Build the simulator core (cabal, about 45 min without cache)
         type: boolean
         default: true
       publish:
@@ -62,6 +66,7 @@ jobs:
   device:
     name: device core (Nix)
     needs: pin
+    if: inputs.device
     runs-on: macos-26
     timeout-minutes: 300
     steps:
@@ -191,8 +196,8 @@ jobs:
   release:
     name: publish release
     needs: [device, simulator]
-    # the simulator core is optional: the release goes out with the device core alone if it was skipped or failed
-    if: ${{ !cancelled() && inputs.publish && needs.device.result == 'success' }}
+    # publishes whatever was built: one core job may be skipped or fail without blocking the other
+    if: ${{ !cancelled() && inputs.publish && (needs.device.result == 'success' || needs.simulator.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -204,30 +209,47 @@ jobs:
           path: assets
           merge-multiple: true
 
+      # a published asset is never replaced (its SHA-256 is pinned by users of the release): a later run of the
+      # same tag only adds the assets the release lacks (e.g. the simulator core after a failed job)
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
-          SIM_RESULT: ${{ needs.simulator.result }}
         run: |
+          rel="core-$TAG"
           cd assets
+          existing=""
+          if gh release view "$rel" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            existing=$(gh release view "$rel" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+            for f in *; do
+              if grep -qxF "$f" <<< "$existing"; then echo "already published, kept: $f"; rm -f "$f"; fi
+            done
+            new=$(ls)
+            [ -n "$new" ] || { echo "nothing new to publish"; exit 0; }
+            gh release upload "$rel" --repo "$GITHUB_REPOSITORY" $new
+            rm -f $new
+            gh release download "$rel" --repo "$GITHUB_REPOSITORY" --skip-existing --pattern '*' --dir .
+            rm -f SHA256SUMS
+          fi
           sha256sum * | tee SHA256SUMS
-          sim_line="- \`ios-core-simulator-aarch64.zip\`: simulator core, upstream \`scripts/ci/ios-sim/build-core.sh\` (cabal, GHC $GHC_VER, macOS objects; retag with \`mac2ios -s\`). For the iOS Simulator only."
-          [ -f ios-core-simulator-aarch64.zip ] || sim_line="- simulator core: not in this release (job result: $SIM_RESULT)"
-          cat > notes.md <<EOF
-          SimpleX Chat iOS core library built by GitHub Actions from the unmodified upstream source.
-
-          - Source: https://github.com/simplex-chat/simplex-chat/tree/$COMMIT (tag \`$TAG\`)
-          - License: AGPL-3.0, see https://github.com/simplex-chat/simplex-chat/blob/$COMMIT/LICENSE. The complete corresponding source is the commit above; the build scripts are in this repository.
-          - Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-
-          Files:
-          - \`ios-core-device-aarch64.zip\`: device core, Nix flake job \`aarch64-darwin-ios:lib:simplex-chat\` (same layout as \`pkg-ios-aarch64-swift-json.zip\` used by upstream \`scripts/ios/prepare.sh\`).
-          $sim_line
-          - \`mac2ios-macos-arm64\`: https://github.com/zw3rk/mobile-core-tools at \`$MAC2IOS_REV\`, built with \`cc -O2\`.
-          - \`SHA256SUMS\`
-          EOF
-          gh release create "core-$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "iOS core $TAG" --notes-file notes.md \
-            ./*.zip mac2ios-macos-arm64 SHA256SUMS
+          {
+            echo "SimpleX Chat iOS core library built by GitHub Actions from the unmodified upstream source."
+            echo ""
+            echo "- Source: https://github.com/simplex-chat/simplex-chat/tree/$COMMIT (tag \`$TAG\`)"
+            echo "- License: AGPL-3.0, see https://github.com/simplex-chat/simplex-chat/blob/$COMMIT/LICENSE. The complete corresponding source is the commit above; the build scripts are in this repository."
+            echo "- Build scripts: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA (last run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo ""
+            echo "Files:"
+            [ ! -f ios-core-device-aarch64.zip ] || echo "- \`ios-core-device-aarch64.zip\`: device core, Nix flake job \`aarch64-darwin-ios:lib:simplex-chat\` (layout of \`pkg-ios-aarch64-swift-json.zip\` used by upstream \`scripts/ios/prepare.sh\`)."
+            [ ! -f ios-core-simulator-aarch64.zip ] || echo "- \`ios-core-simulator-aarch64.zip\`: simulator core, upstream \`scripts/ci/ios-sim/build-core.sh\` (cabal, GHC $GHC_VER, macOS objects: retag with \`mac2ios -s\`). iOS Simulator only."
+            [ ! -f mac2ios-macos-arm64 ] || echo "- \`mac2ios-macos-arm64\`: https://github.com/zw3rk/mobile-core-tools at \`$MAC2IOS_REV\`, built with \`cc -O2\`."
+            echo "- \`SHA256SUMS\`"
+          } > ../notes.md
+          if [ -n "$existing" ]; then
+            gh release upload "$rel" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS
+            gh release edit "$rel" --repo "$GITHUB_REPOSITORY" --notes-file ../notes.md
+          else
+            gh release create "$rel" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "iOS core $TAG" --notes-file ../notes.md ./*
+          fi
