@@ -1,0 +1,233 @@
+name: ios-core
+
+# Builds the SimpleX Chat iOS core library from the unmodified upstream source
+# (https://github.com/simplex-chat/simplex-chat) at a given tag and publishes it as a GitHub Release:
+#   device:    Nix flake job aarch64-darwin-ios:lib:simplex-chat (the package SimpleX's own iOS releases use)
+#   simulator: upstream scripts/ci/ios-sim/build-core.sh (cabal + native macOS GHC; simulator only, not devices)
+#   mac2ios:   zw3rk/mobile-core-tools mac2ios, used by upstream scripts/ios/prepare.sh to retag the objects
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream simplex-chat tag
+        type: string
+        default: v7.1.5
+      commit:
+        description: Commit the tag must point to (checked against the upstream repository)
+        type: string
+        default: d334409de59d1f84e0a28254b1d269fea376bd58
+      simulator:
+        description: Also build the simulator core (cabal, about 1 h without cache)
+        type: boolean
+        default: true
+      publish:
+        description: Publish the GitHub Release core-<tag>
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-core-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  GHC_VER: 9.6.3
+  CABAL_VER: 3.10.2.0
+  MAC2IOS_REV: 4dcb77d5ea896d749381806dfab5358851b08951
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  pin:
+    name: check tag and commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Tag points to commit
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.-]*$ ]] || { echo "::error::bad tag $TAG"; exit 1; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full sha"; exit 1; }
+          refs=$(git ls-remote https://github.com/simplex-chat/simplex-chat.git "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          remote=$(echo "$refs" | awk '$2 ~ /\^\{\}$/ {print $1}')
+          [ -n "$remote" ] || remote=$(echo "$refs" | awk '{print $1}' | head -1)
+          echo "tag $TAG -> $remote (expected $COMMIT)"
+          [ "$remote" = "$COMMIT" ] || { echo "::error::$TAG is $remote, not $COMMIT"; exit 1; }
+
+  device:
+    name: device core (Nix)
+    needs: pin
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: builder
+
+      # full history: the flake is read from the git tree, as in upstream's Nix jobs
+      - name: Checkout upstream simplex-chat
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: simplex-chat/simplex-chat
+          ref: ${{ inputs.commit }}
+          path: upstream
+          persist-credentials: false
+          fetch-depth: 0
+          filter: tree:0
+
+      - name: Show runner
+        run: sw_vers; sysctl -n hw.ncpu hw.memsize; df -h /
+
+      - name: Build core library (Nix)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: builder/scripts/build-device-core.sh upstream "$RUNNER_TEMP/out/ios-core-device-aarch64.zip"
+
+      - name: Check core package
+        run: builder/scripts/check-core.sh "$RUNNER_TEMP/out/ios-core-device-aarch64.zip" device
+
+      - name: Build mac2ios
+        run: |
+          t=$(mktemp -d)
+          for f in mac2ios.c ar.h macho.h; do
+            curl --proto '=https' --tlsv1.2 -sSfL -o "$t/$f" "https://raw.githubusercontent.com/zw3rk/mobile-core-tools/$MAC2IOS_REV/$f"
+          done
+          cc -O2 -o "$RUNNER_TEMP/out/mac2ios-macos-arm64" "$t/mac2ios.c"
+          file "$RUNNER_TEMP/out/mac2ios-macos-arm64"
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: device
+          path: ${{ runner.temp }}/out/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  simulator:
+    name: simulator core (cabal)
+    needs: pin
+    if: inputs.simulator
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: builder
+
+      - name: Checkout upstream simplex-chat
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: simplex-chat/simplex-chat
+          ref: ${{ inputs.commit }}
+          path: upstream
+          persist-credentials: false
+
+      - name: Use the macOS 26 SDK
+        working-directory: upstream
+        run: scripts/ci/ios-sim/use-macos26-sdk.sh
+
+      - name: Setup Haskell
+        uses: simplex-chat/setup-haskell-action@d9b5b3fcf7ca56b8fe585c9b77d3b0ce466affd2 # v2
+        with:
+          ghc-version: ${{ env.GHC_VER }}
+          cabal-version: ${{ env.CABAL_VER }}
+
+      - name: Install libraries
+        run: brew install openssl@3 libffi gmp
+
+      - name: Restore cabal store
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cabal/packages
+            ~/.cabal/store
+            ~/.local/state/cabal/store
+            ~/.cache/cabal/packages
+            upstream/dist-newstyle
+          key: cabal-macos26-ghc${{ env.GHC_VER }}-${{ inputs.commit }}-${{ github.run_id }}
+          restore-keys: |
+            cabal-macos26-ghc${{ env.GHC_VER }}-${{ inputs.commit }}-
+            cabal-macos26-ghc${{ env.GHC_VER }}-
+
+      - name: Build core library (cabal)
+        id: build
+        working-directory: upstream
+        run: scripts/ci/ios-sim/build-core.sh "$RUNNER_TEMP/out/ios-core-simulator-aarch64.zip"
+
+      - name: Save cabal store
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cabal/packages
+            ~/.cabal/store
+            ~/.local/state/cabal/store
+            ~/.cache/cabal/packages
+            upstream/dist-newstyle
+          key: cabal-macos26-ghc${{ env.GHC_VER }}-${{ inputs.commit }}-${{ github.run_id }}
+
+      - name: Check core package
+        run: builder/scripts/check-core.sh "$RUNNER_TEMP/out/ios-core-simulator-aarch64.zip" simulator
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: simulator
+          path: ${{ runner.temp }}/out/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: [device, simulator]
+    # the simulator core is optional: the release goes out with the device core alone if it was skipped or failed
+    if: ${{ !cancelled() && inputs.publish && needs.device.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          SIM_RESULT: ${{ needs.simulator.result }}
+        run: |
+          cd assets
+          sha256sum * | tee SHA256SUMS
+          sim_line="- \`ios-core-simulator-aarch64.zip\`: simulator core, upstream \`scripts/ci/ios-sim/build-core.sh\` (cabal, GHC $GHC_VER, macOS objects; retag with \`mac2ios -s\`). For the iOS Simulator only."
+          [ -f ios-core-simulator-aarch64.zip ] || sim_line="- simulator core: not in this release (job result: $SIM_RESULT)"
+          cat > notes.md <<EOF
+          SimpleX Chat iOS core library built by GitHub Actions from the unmodified upstream source.
+
+          - Source: https://github.com/simplex-chat/simplex-chat/tree/$COMMIT (tag \`$TAG\`)
+          - License: AGPL-3.0, see https://github.com/simplex-chat/simplex-chat/blob/$COMMIT/LICENSE. The complete corresponding source is the commit above; the build scripts are in this repository.
+          - Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Files:
+          - \`ios-core-device-aarch64.zip\`: device core, Nix flake job \`aarch64-darwin-ios:lib:simplex-chat\` (same layout as \`pkg-ios-aarch64-swift-json.zip\` used by upstream \`scripts/ios/prepare.sh\`).
+          $sim_line
+          - \`mac2ios-macos-arm64\`: https://github.com/zw3rk/mobile-core-tools at \`$MAC2IOS_REV\`, built with \`cc -O2\`.
+          - \`SHA256SUMS\`
+          EOF
+          gh release create "core-$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "iOS core $TAG" --notes-file notes.md \
+            ./*.zip mac2ios-macos-arm64 SHA256SUMS
