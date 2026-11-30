@@ -250,6 +250,9 @@ jobs:
             gh release upload "$rel" --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS
             gh release edit "$rel" --repo "$GITHUB_REPOSITORY" --notes-file ../notes.md
           else
-            gh release create "$rel" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            # GITHUB_TOKEN may not create a tag on a commit that adds workflow files (403): the tag is pushed by hand
+            git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$rel" > /dev/null || {
+              echo "::error::tag $rel does not exist: run 'git tag $rel $GITHUB_SHA && git push origin $rel', then re-run this job"; exit 1; }
+            gh release create "$rel" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "iOS core $TAG" --notes-file ../notes.md ./*
           fi

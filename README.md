@@ -3,7 +3,8 @@
 CI builds of the [SimpleX Chat](https://github.com/simplex-chat/simplex-chat) iOS core library from the
 unmodified upstream source, published as GitHub Releases (`core-<upstream tag>`) with `SHA256SUMS`.
 
-Run **Actions → ios-core → Run workflow** with an upstream tag and the commit it points to (checked against
+Push the release tag first (`git tag core-v7.1.5 && git push origin core-v7.1.5`: the workflow token may not
+create it), then run **Actions → ios-core → Run workflow** with an upstream tag and the commit it points to (checked against
 the upstream repository). The workflow builds:
 
 | Release asset | How | For |
@@ -15,7 +16,8 @@ the upstream repository). The workflow builds:
 The zips have the layout of `pkg-ios-aarch64-swift-json.zip` expected by upstream `scripts/ios/prepare.sh`
 (copy to `~/Downloads/pkg-ios-aarch64-swift-json.zip`, then run `scripts/ios/prepare.sh` in an upstream checkout).
 
-Nothing here modifies the upstream source.
+A published asset is never replaced (its SHA-256 may be pinned elsewhere); a later run of the same tag only adds
+missing assets (untick *device* to build only the simulator core). Nothing here modifies the upstream source.
 
 ## License
 
