@@ -17,7 +17,9 @@ The zips have the layout of `pkg-ios-aarch64-swift-json.zip` expected by upstrea
 (copy to `~/Downloads/pkg-ios-aarch64-swift-json.zip`, then run `scripts/ios/prepare.sh` in an upstream checkout).
 
 A published asset is never replaced (its SHA-256 may be pinned elsewhere); a later run of the same tag only adds
-missing assets (untick *device* to build only the simulator core). Nothing here modifies the upstream source.
+missing assets (untick *device* to build only the simulator core). If the release job is refused (HTTP 403 for
+the workflow token, seen on this account), publish the run's artifacts with `gh run download <run> -D assets` and
+`gh release create core-<tag> --verify-tag assets/*/* SHA256SUMS`. Nothing here modifies the upstream source.
 
 ## License
 
